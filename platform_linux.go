@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -73,5 +74,8 @@ func moveToTrash(path string) error {
 		return nil
 	}
 }
+
+// openCommand opens a file in its default app.
+func openCommand(path string) *exec.Cmd { return exec.Command("xdg-open", path) }
 
 func isOffline(os.FileInfo) bool { return false }

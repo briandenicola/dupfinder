@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 var (
@@ -47,6 +48,7 @@ type model struct {
 	opts      ScanOptions
 	permanent bool
 	remove    func(string) error
+	open      func(string) error
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -62,16 +64,33 @@ type model struct {
 	onFiles       bool            // focus is on the file list
 	status        string
 	outcome       PurgeResult
+
+	// Image previews, only used when looking for similar images.
+	compare    bool // the side by side view is open
+	profile    termenv.Profile
+	thumbs     map[string]thumb
+	thumbOrder []string // oldest first
+	loading    bool
 }
 
 func newModel(opts ScanOptions, permanent bool) *model {
-	m := &model{opts: opts, permanent: permanent, remove: moveToTrash, marks: map[string]bool{},
+	m := &model{opts: opts, permanent: permanent, remove: moveToTrash, open: openFile, profile: lipgloss.ColorProfile(), thumbs: map[string]thumb{}, marks: map[string]bool{},
 		progress: &Progress{}, purged: &atomic.Int64{}, width: 80, height: 24}
 	if permanent {
 		m.remove = os.Remove
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	return m
+}
+
+// openFile shows a file in its default app without waiting for it to close.
+func openFile(path string) error {
+	cmd := openCommand(path)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }
 
 func tick() tea.Cmd {
@@ -86,12 +105,19 @@ func (m *model) Init() tea.Cmd {
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmd := m.update(msg)
+	return m, tea.Batch(cmd, m.loadPreview())
+}
+
+func (m *model) update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
+	case thumbMsg:
+		m.storeThumb(msg)
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 	case tickMsg:
 		if m.screen == scanning || m.screen == purging {
-			return m, tick()
+			return tick()
 		}
 	case scanDoneMsg:
 		m.scan, m.err, m.screen = msg.res, msg.err, browsing
@@ -99,9 +125,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.outcome, m.screen = PurgeResult(msg), results
 		m.dropRemoved()
 	case tea.KeyMsg:
-		return m.key(msg.String())
+		_, cmd := m.key(msg.String())
+		return cmd
 	}
-	return m, nil
+	return nil
 }
 
 func (m *model) key(k string) (tea.Model, tea.Cmd) {
@@ -146,7 +173,27 @@ func (m *model) browseKey(k string) (tea.Model, tea.Cmd) {
 	}
 	g := m.scan.Groups[m.group]
 	top, _ := m.listHeights()
+	if m.compare {
+		switch k {
+		case "c", "esc":
+			m.compare = false
+			return m, nil
+		case "left", "h", "shift+tab":
+			k = "up"
+		case "right", "l", "tab":
+			k = "down"
+		case "pgup", "pgdown":
+			m.onFiles = false
+			m.move(map[string]int{"pgup": -1, "pgdown": 1}[k])
+			m.onFiles = true
+			return m, nil
+		}
+	}
 	switch k {
+	case "c":
+		if m.opts.Similar {
+			m.compare, m.onFiles = true, true
+		}
 	case "up", "k":
 		m.move(-1)
 	case "down", "j":
@@ -194,6 +241,31 @@ func (m *model) browseKey(k string) (tea.Model, tea.Cmd) {
 			m.keepOnly(g, pick(g, k == "N"))
 		}
 		m.status = map[string]string{"N": "Keeping the newest", "O": "Keeping the oldest"}[k] + " copy in every set."
+	case "b", "B":
+		if !m.opts.Similar {
+			break
+		}
+		// The best image comes first in each set.
+		if k == "b" {
+			m.keepOnly(g, 0)
+			m.status = "Keeping the best image in this set."
+			break
+		}
+		for _, g := range m.scan.Groups {
+			m.keepOnly(g, 0)
+		}
+		m.status = "Keeping the best image in every set."
+	case "v":
+		// Only for images: opening any other file could run a program.
+		if !m.opts.Similar {
+			break
+		}
+		p := g.Files[m.file].Path
+		if err := m.open(p); err != nil {
+			m.status = "Could not open the image: " + clean(err.Error())
+		} else {
+			m.status = "Opening " + clean(filepath.Base(p))
+		}
 	case "u":
 		for _, f := range g.Files {
 			delete(m.marks, f.Path)
@@ -251,9 +323,12 @@ func (m *model) marked(g Group) (n int) {
 
 func (m *model) totals() (count int, bytes int64) {
 	for _, g := range m.scan.Groups {
-		n := m.marked(g)
-		count += n
-		bytes += int64(n) * g.Size
+		for _, f := range g.Files {
+			if m.marks[f.Path] {
+				count++
+				bytes += f.Size
+			}
+		}
 	}
 	return count, bytes
 }
@@ -261,7 +336,7 @@ func (m *model) totals() (count int, bytes int64) {
 func (m *model) jobs() []PurgeJob {
 	var jobs []PurgeJob
 	for _, g := range m.scan.Groups {
-		job := PurgeJob{Hash: g.Hash}
+		var job PurgeJob
 		for _, f := range g.Files {
 			if m.marks[f.Path] {
 				job.Remove = append(job.Remove, f)
@@ -312,6 +387,7 @@ func (m *model) dropRemoved() {
 	}
 	m.scan.Groups = groups
 	m.group, m.file, m.onFiles = clamp(m.group, len(groups)), 0, false
+	m.compare = false
 }
 
 // listHeights splits the rows left over by the fixed lines between the lists.
@@ -330,7 +406,9 @@ func (m *model) View() string {
 	case scanning:
 		add("")
 		add(fmt.Sprintf("Scanning… %d files found", m.progress.Found.Load()))
-		if n := m.progress.ToHash.Load(); n > 0 {
+		if n := m.progress.ToHash.Load(); n > 0 && m.opts.Similar {
+			add(fmt.Sprintf("Looking at images: %d of %d", m.progress.Compared.Load(), n))
+		} else if n > 0 {
 			add(fmt.Sprintf("Comparing %d files of matching size, %s read", n, humanSize(m.progress.Hashed.Load())))
 		}
 		add("")
@@ -346,7 +424,11 @@ func (m *model) View() string {
 	case results:
 		m.viewResults(add)
 	case browsing:
-		m.viewBrowse(add)
+		if m.compare {
+			m.viewCompare(add)
+		} else {
+			m.viewBrowse(add)
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -362,9 +444,13 @@ func (m *model) viewBrowse(add func(string)) {
 	for _, g := range m.scan.Groups {
 		wasted += g.Wasted()
 	}
-	summary := fmt.Sprintf("%d duplicate sets, %s in extra copies", len(m.scan.Groups), humanSize(wasted))
+	kind := "duplicate sets"
+	if m.opts.Similar {
+		kind = "sets of similar images"
+	}
+	summary := fmt.Sprintf("%d %s, %s in extra copies", len(m.scan.Groups), kind, humanSize(wasted))
 	if n := len(m.scan.Errors); n > 0 {
-		summary += fmt.Sprintf(" · %d unreadable (see -list)", n)
+		summary += fmt.Sprintf(" · %d not compared (see -list)", n)
 	}
 	if n := m.scan.Offline; n > 0 {
 		summary += fmt.Sprintf(" · %d online-only skipped", n)
@@ -375,13 +461,53 @@ func (m *model) viewBrowse(add func(string)) {
 	add(summary)
 	if len(m.scan.Groups) == 0 {
 		add("")
-		add(keepStyle.Render("No duplicates left."))
+		add(keepStyle.Render("Nothing to purge: no duplicates found."))
 		add(dimStyle.Render("q quit"))
 		return
 	}
 
+	pane := m.paneWidth()
+	lists := *m
+	lists.width -= pane
+	var rows []string
+	lists.viewLists(func(s string) { rows = append(rows, ansi.Truncate(s, lists.width, "…")) })
+	if pane > 0 {
+		preview := m.viewImage(m.scan.Groups[m.group].Files[m.file], pane-2, len(rows))
+		for i := range rows {
+			gap := strings.Repeat(" ", max(0, lists.width-ansi.StringWidth(rows[i])))
+			rows[i] += gap + "  " + preview[i]
+		}
+	}
+	for _, r := range rows {
+		add(r)
+	}
+
+	add(dimStyle.Render(strings.Repeat("─", max(0, m.width))))
+	add(m.statusLine())
+	if m.onFiles {
+		add(dimStyle.Render("enter keep this, purge others · x mark one · u unmark set · tab back · p purge"))
+	} else {
+		add(dimStyle.Render("enter open set · u unmark set · U unmark all · p purge · q quit"))
+	}
+	if m.opts.Similar {
+		add(dimStyle.Render("c compare · v open · keep best/newest/oldest: b/n/o this set, B/N/O every set"))
+	} else {
+		add(dimStyle.Render("keep newest/oldest: n/o this set, N/O every set"))
+	}
+}
+
+func (m *model) statusLine() string {
+	if m.status != "" {
+		return m.status
+	}
+	count, bytes := m.totals()
+	return fmt.Sprintf("Marked to purge: %d files, %s", count, humanSize(bytes))
+}
+
+// viewLists shows the sets, then the copies in the selected one.
+func (m *model) viewLists(add func(string)) {
 	top, bottom := m.listHeights()
-	add(m.rule("Duplicate sets", !m.onFiles))
+	add(m.rule("Sets", !m.onFiles))
 	from, to := window(m.group, len(m.scan.Groups), top)
 	for i := from; i < to; i++ {
 		g := m.scan.Groups[i]
@@ -389,7 +515,11 @@ func (m *model) viewBrowse(add func(string)) {
 		if n := m.marked(g); n > 0 {
 			state = fmt.Sprintf("purge %d", n)
 		}
-		row := fmt.Sprintf(" %-10s %4d × %9s  %s", state, len(g.Files), humanSize(g.Size), clean(filepath.Base(g.Files[0].Path)))
+		count := fmt.Sprintf("%4d × %9s", len(g.Files), humanSize(g.Files[0].Size))
+		if m.opts.Similar {
+			count = fmt.Sprintf("%4d images", len(g.Files))
+		}
+		row := fmt.Sprintf(" %-10s %s  %s", state, count, clean(filepath.Base(g.Files[0].Path)))
 		style := lipgloss.NewStyle()
 		if state != "" {
 			style = purgeStyle
@@ -413,25 +543,14 @@ func (m *model) viewBrowse(add func(string)) {
 			state, style = "keep ", keepStyle
 		}
 		prefix := fmt.Sprintf(" %s  %s  ", state, f.ModTime.Format("2006-01-02 15:04"))
+		if m.opts.Similar {
+			prefix = fmt.Sprintf(" %s  %s", state, imageDetails(m.opts, f))
+		}
 		add(m.row(prefix+tail(clean(f.Path), m.width-ansi.StringWidth(prefix)), style, i == m.file, m.onFiles))
 	}
 	for i := to - from; i < bottom; i++ {
 		add("")
 	}
-
-	count, bytes := m.totals()
-	add(dimStyle.Render(strings.Repeat("─", max(0, m.width))))
-	if m.status != "" {
-		add(m.status)
-	} else {
-		add(fmt.Sprintf("Marked to purge: %d files, %s", count, humanSize(bytes)))
-	}
-	if m.onFiles {
-		add(dimStyle.Render("enter keep this, purge others · x mark one · u unmark set · tab back · p purge"))
-	} else {
-		add(dimStyle.Render("enter open set · u unmark set · U unmark all · p purge · q quit"))
-	}
-	add(dimStyle.Render("keep newest/oldest: n/o this set, N/O every set"))
 }
 
 func (m *model) viewConfirm(add func(string)) {
@@ -442,6 +561,11 @@ func (m *model) viewConfirm(add func(string)) {
 	} else {
 		add(warnStyle.Render(fmt.Sprintf("Move %d files (%s) to the %s?", n, humanSize(bytes), trashName)))
 	}
+	rows := m.height - 7
+	if m.opts.Similar {
+		add(similarityCaveat)
+		rows--
+	}
 	add("")
 	var paths []string
 	for _, j := range m.jobs() {
@@ -449,7 +573,7 @@ func (m *model) viewConfirm(add func(string)) {
 			paths = append(paths, f.Path)
 		}
 	}
-	m.addSome(add, paths, m.height-7)
+	m.addSome(add, paths, rows)
 	add("")
 	add("y yes · n no")
 }
@@ -527,6 +651,16 @@ func clean(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// imageDetails describes a similar image in columns, or is empty for other scans.
+func imageDetails(opts ScanOptions, f File) string {
+	if !opts.Similar {
+		return ""
+	}
+	// Rounding down keeps 100% for the best image and near-perfect matches apart.
+	return fmt.Sprintf("%3d%%  %11s  %-4s  %9s  ", int(f.Match), fmt.Sprintf("%d×%d", f.Width, f.Height),
+		strings.ToUpper(strings.TrimPrefix(filepath.Ext(f.Path), ".")), humanSize(f.Size))
 }
 
 func humanSize(n int64) string {

@@ -24,14 +24,19 @@ func run() error {
 	var opts ScanOptions
 	flag.Int64Var(&opts.MinSize, "min-size", 1, "ignore files smaller than this many `bytes`")
 	flag.BoolVar(&opts.All, "all", false, "also search .git, .hg, .svn and node_modules")
+	flag.BoolVar(&opts.Similar, "similar", false, "find images that look alike, whatever their name, format, size or quality")
+	flag.Float64Var(&opts.MinMatch, "match", defaultMinMatch, "with -similar, how alike images must be, as a `percentage` from 80 to 100")
 	list := flag.Bool("list", false, "print duplicates and exit, without changing anything")
 	permanent := flag.Bool("permanent", false, "delete files permanently instead of using the "+trashName)
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: dupfinder [flags] [directory ...]\n\n"+
-			"Finds files with identical content. Searches the current directory by default.\n\nFlags:\n")
+			"Finds files with identical content, or images that look alike with -similar.\nSearches the current directory by default.\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if !(opts.MinMatch >= 80 && opts.MinMatch <= 100) {
+		return errors.New("-match must be from 80 to 100")
+	}
 	opts.Roots = flag.Args()
 	if len(opts.Roots) == 0 {
 		opts.Roots = []string{"."}
@@ -60,16 +65,20 @@ func printList(opts ScanOptions) error {
 	}
 	var wasted int64
 	for _, g := range res.Groups {
-		fmt.Printf("%d copies, %s each\n", len(g.Files), humanSize(g.Size))
+		if opts.Similar {
+			fmt.Printf("%d similar images, best first\n", len(g.Files))
+		} else {
+			fmt.Printf("%d copies, %s each\n", len(g.Files), humanSize(g.Files[0].Size))
+		}
 		for _, f := range g.Files {
-			fmt.Printf("  %s\n", clean(f.Path))
+			fmt.Printf("  %s%s\n", imageDetails(opts, f), clean(f.Path))
 		}
 		fmt.Println()
 		wasted += g.Wasted()
 	}
-	fmt.Printf("%d duplicate sets in %d files. Keeping one of each would free %s.\n", len(res.Groups), res.Files, humanSize(wasted))
+	fmt.Printf("%d sets in %d files. Keeping one of each would free %s.\n", len(res.Groups), res.Files, humanSize(wasted))
 	for _, e := range res.Errors {
-		fmt.Fprintln(os.Stderr, "could not read:", clean(e))
+		fmt.Fprintln(os.Stderr, "not compared:", clean(e))
 	}
 	return nil
 }

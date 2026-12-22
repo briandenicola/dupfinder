@@ -64,7 +64,7 @@ func TestScan(t *testing.T) {
 		t.Fatalf("got %d groups: %+v", len(res.Groups), res.Groups)
 	}
 	for i, size := range []int64{int64(len(big)), 5} {
-		if g := res.Groups[i]; g.Size != size || len(g.Files) != 2 {
+		if g := res.Groups[i]; g.Files[0].Size != size || len(g.Files) != 2 {
 			t.Errorf("group %d = %+v", i, g)
 		}
 	}

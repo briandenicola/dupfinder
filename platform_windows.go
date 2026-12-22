@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -63,6 +64,11 @@ func moveToTrash(path string) error {
 		return errors.New("not removed, because the move to the Recycle Bin was cancelled")
 	}
 	return nil
+}
+
+// openCommand opens a file in its default app.
+func openCommand(path string) *exec.Cmd {
+	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
 }
 
 // isOffline reports whether reading the file would download it, as with

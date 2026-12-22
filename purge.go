@@ -9,7 +9,6 @@ import (
 
 // PurgeJob removes files from one group while at least one kept copy survives.
 type PurgeJob struct {
-	Hash   [32]byte
 	Keep   []File
 	Remove []File
 }
@@ -32,7 +31,7 @@ func Purge(ctx context.Context, jobs []PurgeJob, remove func(string) error, done
 			}
 			ferr := err
 			if ferr == nil {
-				ferr = removeVerified(ctx, job, keeper, f, remove)
+				ferr = removeVerified(ctx, keeper, f, remove)
 			}
 			if ferr != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", f.Path, ferr))
@@ -51,14 +50,14 @@ func verifiedKeeper(ctx context.Context, job PurgeJob) (os.FileInfo, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if h, err := hashFile(ctx, k.Path, -1, nil); err == nil && h == job.Hash {
+		if h, err := hashFile(ctx, k.Path, -1, nil); err == nil && h == k.Hash {
 			return info, nil
 		}
 	}
 	return nil, errors.New("not removed, because the copy to keep is missing or has changed")
 }
 
-func removeVerified(ctx context.Context, job PurgeJob, keeper os.FileInfo, f File, remove func(string) error) error {
+func removeVerified(ctx context.Context, keeper os.FileInfo, f File, remove func(string) error) error {
 	info, err := os.Lstat(f.Path)
 	if err != nil {
 		return err
@@ -73,7 +72,7 @@ func removeVerified(ctx context.Context, job PurgeJob, keeper os.FileInfo, f Fil
 	if err != nil {
 		return err
 	}
-	if h != job.Hash {
+	if h != f.Hash {
 		return errors.New("not removed, because it changed since the scan")
 	}
 	return remove(f.Path)
