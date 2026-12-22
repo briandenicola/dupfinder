@@ -19,9 +19,13 @@ import (
 // share a size but differ early on without reading them in full.
 const prefixSize = 64 * 1024
 
-// skippedDirs are managed by other tools; deleting "duplicates" inside them
-// breaks repositories and installs.
-var skippedDirs = map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true}
+// skippedDirs are managed by other tools. Deleting "duplicates" inside them
+// breaks repositories and installs, and a NAS keeps thumbnails, deleted files and
+// snapshots in them that would match the real files.
+var skippedDirs = map[string]bool{
+	".git": true, ".hg": true, ".svn": true, "node_modules": true,
+	"@eaDir": true, "#recycle": true, "#snapshot": true, // Synology
+}
 
 type File struct {
 	Path    string

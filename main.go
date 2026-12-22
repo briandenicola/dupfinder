@@ -23,9 +23,9 @@ func main() {
 func run() error {
 	var opts ScanOptions
 	flag.Int64Var(&opts.MinSize, "min-size", 1, "ignore files smaller than this many `bytes`")
-	flag.BoolVar(&opts.All, "all", false, "also search .git, .hg, .svn and node_modules")
+	flag.BoolVar(&opts.All, "all", false, "also search folders that are skipped by default, such as .git, node_modules and @eaDir")
 	flag.BoolVar(&opts.Similar, "similar", false, "find images that look alike, whatever their name, format, size or quality")
-	flag.Float64Var(&opts.MinMatch, "match", defaultMinMatch, "with -similar, how alike images must be, as a `percentage` from 80 to 100")
+	flag.Float64Var(&opts.MinMatch, "match", defaultMinMatch, "how alike images must be, as a `percentage` from 80 to 100; turns on -similar")
 	list := flag.Bool("list", false, "print duplicates and exit, without changing anything")
 	permanent := flag.Bool("permanent", false, "delete files permanently instead of using the "+trashName)
 	flag.Usage = func() {
@@ -34,6 +34,11 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "match" {
+			opts.Similar = true // it means nothing otherwise
+		}
+	})
 	if !(opts.MinMatch >= 80 && opts.MinMatch <= 100) {
 		return errors.New("-match must be from 80 to 100")
 	}

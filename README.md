@@ -26,10 +26,10 @@ It searches the current directory, including subdirectories, by default.
 | --- | --- |
 | `-list` | Print duplicates and exit, without changing anything |
 | `-similar` | Find images that look alike instead of identical files |
-| `-match N` | With `-similar`, how alike images must be, from 80 to 100 (default 97) |
+| `-match N` | How alike images must be, from 80 to 100 (default 97). Turns on `-similar` |
 | `-permanent` | Delete files for good instead of using the Recycle Bin or trash |
 | `-min-size N` | Ignore files smaller than N bytes (default 1, which skips empty files) |
-| `-all` | Also search `.git`, `.hg`, `.svn` and `node_modules` |
+| `-all` | Also search folders skipped by default: `.git`, `.hg`, `.svn`, `node_modules`, and Synology's `@eaDir`, `#recycle` and `#snapshot` |
 
 ## Similar images
 

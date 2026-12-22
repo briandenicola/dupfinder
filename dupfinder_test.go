@@ -52,6 +52,7 @@ func TestScan(t *testing.T) {
 	write(t, d, "sub/b.txt", []byte("hello"), 0)
 	write(t, d, "c.txt", []byte("world"), 0)
 	write(t, d, ".git/a", []byte("hello"), 0)
+	write(t, d, "@eaDir/a.txt/thumb", []byte("hello"), 0)
 	write(t, d, "empty1", nil, 0)
 	write(t, d, "empty2", nil, 0)
 	if err := os.Link(a, filepath.Join(d, "z-link.txt")); err != nil {
