@@ -1,0 +1,278 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// prefixSize is how much of each file is hashed first, to rule out files that
+// share a size but differ early on without reading them in full.
+const prefixSize = 64 * 1024
+
+// skippedDirs are managed by other tools; deleting "duplicates" inside them
+// breaks repositories and installs.
+var skippedDirs = map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true}
+
+type File struct {
+	Path    string
+	Size    int64
+	ModTime time.Time
+}
+
+// Group is a set of two or more files with identical content.
+type Group struct {
+	Hash  [sha256.Size]byte
+	Size  int64
+	Files []File
+}
+
+type ScanOptions struct {
+	Roots   []string
+	MinSize int64
+	All     bool // also descend into skippedDirs
+}
+
+// Progress is updated during a scan and may be read concurrently.
+type Progress struct {
+	Found  atomic.Int64 // files seen
+	ToHash atomic.Int64 // files that share a size with another
+	Hashed atomic.Int64 // bytes read
+}
+
+type ScanResult struct {
+	Groups    []Group
+	Files     int64
+	HardLinks int      // extra names for a file already listed
+	Offline   int      // cloud placeholders that would need downloading
+	Errors    []string // unreadable files and folders
+}
+
+// Scan finds files with identical content. Files are compared by size, then by
+// a hash of their first bytes, then by a SHA-256 of everything.
+func Scan(ctx context.Context, opts ScanOptions, p *Progress) (ScanResult, error) {
+	var res ScanResult
+	bySize := map[int64][]File{}
+	for _, root := range opts.Roots {
+		root, err := resolveRoot(root)
+		if err != nil {
+			return res, err
+		}
+		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				res.Errors = append(res.Errors, err.Error())
+				return nil // keep going with the rest of the tree
+			}
+			if d.IsDir() {
+				if path != root && !opts.All && skippedDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil // symlinks, devices, sockets
+			}
+			info, err := d.Info()
+			if err != nil {
+				res.Errors = append(res.Errors, err.Error())
+				return nil
+			}
+			p.Found.Add(1)
+			if info.Size() < opts.MinSize {
+				return nil
+			}
+			if isOffline(info) {
+				res.Offline++
+				return nil
+			}
+			bySize[info.Size()] = append(bySize[info.Size()], File{path, info.Size(), info.ModTime()})
+			return nil
+		})
+		if err != nil {
+			return res, err
+		}
+	}
+	res.Files = p.Found.Load()
+
+	var candidates []File
+	for _, files := range bySize {
+		if len(files) > 1 {
+			candidates = append(candidates, files...)
+		}
+	}
+	p.ToHash.Store(int64(len(candidates)))
+
+	// Files no longer than the prefix are fully hashed by the first pass.
+	var groups []Group
+	var large []File
+	for _, g := range groupByHash(ctx, candidates, prefixSize, p, &res) {
+		if g.Size <= prefixSize {
+			groups = append(groups, g)
+		} else {
+			large = append(large, g.Files...)
+		}
+	}
+	groups = append(groups, groupByHash(ctx, large, -1, p, &res)...)
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	for _, g := range groups {
+		n := len(g.Files)
+		g.Files = dropHardLinks(g.Files)
+		res.HardLinks += n - len(g.Files)
+		if len(g.Files) > 1 {
+			res.Groups = append(res.Groups, g)
+		}
+	}
+	sort.Slice(res.Groups, func(i, j int) bool {
+		a, b := res.Groups[i], res.Groups[j]
+		if wa, wb := a.Wasted(), b.Wasted(); wa != wb {
+			return wa > wb
+		}
+		return a.Files[0].Path < b.Files[0].Path
+	})
+	return res, nil
+}
+
+// Wasted is the space freed by keeping a single copy.
+func (g Group) Wasted() int64 { return g.Size * int64(len(g.Files)-1) }
+
+func resolveRoot(root string) (string, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", root)
+	}
+	// WalkDir does not follow a root that is itself a link.
+	if li, err := os.Lstat(abs); err == nil && !li.IsDir() {
+		return filepath.EvalSymlinks(abs)
+	}
+	return abs, nil
+}
+
+// groupByHash hashes files in parallel and returns the sets that match.
+func groupByHash(ctx context.Context, files []File, limit int64, p *Progress, res *ScanResult) []Group {
+	type key struct {
+		size int64
+		hash [sha256.Size]byte
+	}
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		sets = map[key][]File{}
+		jobs = make(chan File)
+	)
+	for range min(runtime.NumCPU(), 8) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				h, err := hashFile(ctx, f.Path, limit, &p.Hashed)
+				mu.Lock()
+				if err == nil {
+					k := key{f.Size, h}
+					sets[k] = append(sets[k], f)
+				} else if ctx.Err() == nil {
+					res.Errors = append(res.Errors, err.Error())
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, f := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs <- f
+	}
+	close(jobs)
+	wg.Wait()
+
+	var groups []Group
+	for k, set := range sets {
+		if len(set) < 2 {
+			continue
+		}
+		sort.Slice(set, func(i, j int) bool { return set[i].Path < set[j].Path })
+		groups = append(groups, Group{Hash: k.hash, Size: k.size, Files: set})
+	}
+	return groups
+}
+
+// hashFile hashes up to limit bytes of a file, or all of it if limit is negative.
+func hashFile(ctx context.Context, path string, limit int64, read *atomic.Int64) (sum [sha256.Size]byte, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if limit >= 0 {
+		r = io.LimitReader(f, limit)
+	}
+	h := sha256.New()
+	if _, err := io.CopyBuffer(h, &trackedReader{ctx, r, read}, make([]byte, 256*1024)); err != nil {
+		return sum, err
+	}
+	h.Sum(sum[:0])
+	return sum, nil
+}
+
+// trackedReader counts bytes and stops when the context is cancelled.
+type trackedReader struct {
+	ctx  context.Context
+	r    io.Reader
+	read *atomic.Int64
+}
+
+func (t *trackedReader) Read(b []byte) (int, error) {
+	if err := t.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := t.r.Read(b)
+	if t.read != nil {
+		t.read.Add(int64(n))
+	}
+	return n, err
+}
+
+// dropHardLinks keeps one name per file on disk. Removing another name for the
+// same data would free nothing. It also covers overlapping roots.
+func dropHardLinks(files []File) []File {
+	var out []File
+	var infos []os.FileInfo
+next:
+	for _, f := range files {
+		info, err := os.Lstat(f.Path)
+		if err != nil {
+			continue // removed since it was hashed
+		}
+		for _, seen := range infos {
+			if os.SameFile(info, seen) {
+				continue next
+			}
+		}
+		infos = append(infos, info)
+		out = append(out, f)
+	}
+	return out
+}
